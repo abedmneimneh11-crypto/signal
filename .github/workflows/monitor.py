@@ -30,6 +30,11 @@ COOLDOWN_H = float(os.getenv("COOLDOWN_HOURS", "6"))
 STATE_FILE = os.getenv("STATE_FILE", "state.json")
 WEBHOOK = os.getenv("DISCORD_WEBHOOK_URL", "")
 MAX_ALERTS = 5
+SOURCES = [x.strip().lower() for x in os.getenv("SOURCES", "cryptocom,hyperliquid").split(",") if x.strip()]
+HL_URL = "https://api.hyperliquid.xyz/info"
+HL_TOP = int(os.getenv("HL_TOP", "12"))                          # extra coins taken from Hyperliquid
+HL_MIN_OI_USD = float(os.getenv("HL_MIN_OI_USD", "20000000"))    # Hyperliquid liquidity gate
+HL_MS = {"15m": 900_000, "1h": 3_600_000, "4h": 14_400_000}
 
 
 # ---------------------------------------------------------------- data access
@@ -95,6 +100,82 @@ def fetch_tickers():
             continue
         out[name] = {"oi_usd": oi * last,
                      "spread_pct": (ask / bid - 1) * 100 if bid > 0 and ask > 0 else 99.0}
+    return out
+
+
+# ---------------------------------------------------------------- Hyperliquid (public, no keys)
+def hl_post(body):
+    data = json.dumps(body).encode("utf-8")
+    last_err = None
+    for attempt in range(3):
+        try:
+            req = urllib.request.Request(HL_URL, data=data, method="POST",
+                                         headers={"Content-Type": "application/json",
+                                                  "User-Agent": "signal-monitor/1.0"})
+            with urllib.request.urlopen(req, timeout=20) as resp:
+                out = json.loads(resp.read().decode("utf-8"))
+            time.sleep(0.15)  # stay well inside the public rate limit
+            return out
+        except (urllib.error.URLError, ValueError) as exc:
+            last_err = exc
+            time.sleep(1.5 * (attempt + 1))
+    raise RuntimeError(f"Hyperliquid request failed ({last_err})")
+
+
+def hl_fetch_candles(coin, timeframe, count=120):
+    """Closed candles only, oldest -> newest."""
+    end = int(time.time() * 1000)
+    start = end - HL_MS[timeframe] * count
+    data = hl_post({"type": "candleSnapshot",
+                    "req": {"coin": coin, "interval": timeframe,
+                            "startTime": start, "endTime": end}})
+    rows = [{"t": float(d["t"]), "o": float(d["o"]), "h": float(d["h"]),
+             "l": float(d["l"]), "c": float(d["c"]), "v": float(d.get("v") or 0)}
+            for d in data]
+    rows.sort(key=lambda r: r["t"])
+    return rows[:-1]
+
+
+def hl_tickers():
+    meta, ctxs = hl_post({"type": "metaAndAssetCtxs"})
+    out = {}
+    for asset, ctx in zip(meta["universe"], ctxs):
+        name = asset.get("name", "")
+        if not name or asset.get("isDelisted") or ":" in name:
+            continue
+        try:
+            mark = float(ctx["markPx"])
+            out[name] = {"oi_usd": float(ctx["openInterest"]) * mark,
+                         "spread_pct": 0.0,
+                         "vol_usd": float(ctx.get("dayNtlVlm") or 0)}
+        except (KeyError, ValueError, TypeError):
+            continue
+    return out
+
+
+def hl_coins(tickers, scanned):
+    ranked = sorted(((n, t) for n, t in tickers.items()
+                     if t["oi_usd"] >= HL_MIN_OI_USD and n.upper() not in scanned),
+                    key=lambda x: -x[1]["vol_usd"])
+    return [n for n, _ in ranked[:HL_TOP]]
+
+
+def make_sources():
+    out = []
+    for name in SOURCES:
+        if name == "cryptocom":
+            out.append({"name": name, "label": "Crypto.com Exchange public data (NOT Bybit)",
+                        "tickers": fetch_tickers, "coins": lambda tk, sc: COINS,
+                        "inst": lambda b: f"{b}USD-PERP", "fetch": fetch_candles,
+                        "min_oi": MIN_OI_USD, "max_spread": MAX_SPREAD_PCT})
+        elif name == "hyperliquid":
+            out.append({"name": name,
+                        "label": "Hyperliquid public data (NOT Bybit; Bybit listing unverified)",
+                        "tickers": hl_tickers, "coins": hl_coins,
+                        "inst": lambda b: b, "fetch": hl_fetch_candles,
+                        "min_oi": HL_MIN_OI_USD, "max_spread": 999.0})
+        else:
+            print(f"unknown source ignored: {name}")
     return out
 
 
@@ -173,9 +254,10 @@ def fmt(x):
 
 
 # ---------------------------------------------------------------- strategy
-def analyse(base, c4, c1, c15):
-    """Return (setup dict, None) or (None, reject reason)."""
-    if min(len(c4), len(c1), len(c15)) < 70:
+def analyse(base, get):
+    """Return (setup dict, None) or (None, reject reason). get(tf) loads candles lazily."""
+    c4 = get("4h")
+    if len(c4) < 70:
         return None, "not enough candle data"
 
     # 1) 4H trend: EMA ribbon (fast group vs slow group) must agree with EMA20/50
@@ -188,6 +270,9 @@ def analyse(base, c4, c1, c15):
         return None, "4H ribbon and EMA20/50 disagree"
 
     # 2) 1H confirmation
+    c1 = get("1h")
+    if len(c1) < 70:
+        return None, "not enough candle data"
     cl1 = [c["c"] for c in c1]
     e9_1, e21_1 = ema(cl1, 9), ema(cl1, 21)
     if side == "SHORT" and not (e9_1 < e21_1 and cl1[-1] < e21_1):
@@ -196,6 +281,9 @@ def analyse(base, c4, c1, c15):
         return None, "1H does not confirm LONG"
 
     # 3) 15M entry: ribbon aligned + retest of EMA21 + candle close, no chasing outside Bollinger
+    c15 = get("15m")
+    if len(c15) < 70:
+        return None, "not enough candle data"
     cl15 = [c["c"] for c in c15]
     f15, s15 = ribbon(cl15)
     if (side == "SHORT" and f15 >= s15) or (side == "LONG" and f15 <= s15):
@@ -277,7 +365,7 @@ def message(s, oi_usd):
         "Reasons:",
     ] + [f"- {r}" for r in s["reasons"]] + [
         f"Liquidity: open interest ~ ${oi_usd:,.0f}",
-        f"Source: Crypto.com Exchange public data (NOT Bybit) | {now}",
+        f"Source: {s.get('source_label', 'public market data (NOT Bybit)')} | {now}",
         "Not financial advice. No orders are placed by this tool.",
     ]
     return "\n".join(lines)
@@ -306,32 +394,50 @@ def save_state(state):
 
 
 # ---------------------------------------------------------------- main
-def scan(dry_run, fetch=fetch_candles, tickers=None):
-    tickers = tickers if tickers is not None else fetch_tickers()
-    state, now, found = load_state(), time.time(), []
-    for base in COINS:
-        inst = f"{base}USD-PERP"
-        tk = tickers.get(inst)
-        if not tk:
-            print(f"{base}: not listed, skipped")
-            continue
-        if tk["oi_usd"] < MIN_OI_USD or tk["spread_pct"] > MAX_SPREAD_PCT:
-            print(f"{base}: skipped (liquidity: OI ${tk['oi_usd']:,.0f}, spread {tk['spread_pct']:.3f}%)")
-            continue
+def scan(dry_run, sources=None):
+    sources = sources if sources is not None else make_sources()
+    state, now, found, scanned = load_state(), time.time(), [], set()
+    failed = 0
+    for src in sources:
         try:
-            setup, why = analyse(base, fetch(inst, "4h"), fetch(inst, "1h"), fetch(inst, "15m"))
-        except Exception as exc:  # keep scanning other coins
-            print(f"{base}: error {exc}")
+            tickers = src["tickers"]()
+        except Exception as exc:
+            print(f"[{src['name']}] tickers failed: {exc}")
+            failed += 1
             continue
-        if not setup:
-            print(f"{base}: no setup ({why})")
-            continue
-        key = f"{base}:{setup['side']}"
-        if now - state.get(key, 0) < COOLDOWN_H * 3600:
-            print(f"{base}: {setup['side']} setup already alerted recently")
-            continue
-        found.append((setup, tk["oi_usd"], key))
+        for base in src["coins"](tickers, scanned):
+            tk = tickers.get(src["inst"](base))
+            if not tk:
+                print(f"[{src['name']}] {base}: not listed, skipped")
+                continue
+            if tk["oi_usd"] < src["min_oi"] or tk["spread_pct"] > src["max_spread"]:
+                print(f"[{src['name']}] {base}: skipped (liquidity: OI ${tk['oi_usd']:,.0f}, "
+                      f"spread {tk['spread_pct']:.3f}%)")
+                continue
+            scanned.add(base.upper())
+            cache = {}
 
+            def get(tf, _i=src["inst"](base), _f=src["fetch"], _c=cache):
+                if tf not in _c:
+                    _c[tf] = _f(_i, tf)
+                return _c[tf]
+            try:
+                setup, why = analyse(base, get)
+            except Exception as exc:  # keep scanning other coins
+                print(f"[{src['name']}] {base}: error {exc}")
+                continue
+            if not setup:
+                print(f"[{src['name']}] {base}: no setup ({why})")
+                continue
+            setup["source_label"] = src["label"]
+            key = f"{src['name']}:{base}:{setup['side']}"
+            if now - state.get(key, 0) < COOLDOWN_H * 3600:
+                print(f"[{src['name']}] {base}: {setup['side']} setup already alerted recently")
+                continue
+            found.append((setup, tk["oi_usd"], key))
+
+    if sources and failed == len(sources):
+        raise RuntimeError("all data sources failed - check the log above")
     found.sort(key=lambda x: x[0]["rr"], reverse=True)
     if not found:
         print("NO OPPORTUNITY")
@@ -372,17 +478,20 @@ def selftest():
           [1521, 1525, 1523, 1527, 1522, 1526, 1524, 1527, 1523, 1519]
     c15 = _mk(f15, 0, 900)
 
-    def fake(inst, tf):
-        return {"4h": c4, "1h": c1, "15m": c15}[tf]
-    os.environ["STATE_FILE"] = "/tmp/selftest_state.json"
+    def src_for(c4_, c1_, c15_, coins=("TEST",)):
+        data = {"4h": c4_, "1h": c1_, "15m": c15_}
+        return [{"name": "test", "label": "Synthetic test data", "coins": lambda tk, sc: list(coins),
+                 "tickers": lambda: {"TESTUSD-PERP": {"oi_usd": 5e7, "spread_pct": 0.01}},
+                 "inst": lambda b: f"{b}USD-PERP", "fetch": lambda i, tf: data[tf],
+                 "min_oi": 1e6, "max_spread": 0.15}]
     global STATE_FILE
     STATE_FILE = "/tmp/selftest_state.json"
-    if os.path.exists(STATE_FILE):
-        os.remove(STATE_FILE)
-    global COINS
-    COINS = ["TEST"]
-    tk = {"TESTUSD-PERP": {"oi_usd": 5e7, "spread_pct": 0.01}}
-    n = scan(True, fetch=fake, tickers=tk)
+
+    def fresh():
+        if os.path.exists(STATE_FILE):
+            os.remove(STATE_FILE)
+    fresh()
+    n = scan(True, sources=src_for(c4, c1, c15))
     print("selftest SHORT found:", n)
 
     K = 1520.0 ** 2
@@ -390,16 +499,39 @@ def selftest():
     def mirror(rows):  # price inversion keeps percentage moves symmetric
         return [{"t": r["t"], "o": K / r["o"], "c": K / r["c"], "v": r["v"],
                  "h": K / r["l"], "l": K / r["h"]} for r in rows]
-    m4, m1, m15 = mirror(c4), mirror(c1), mirror(c15)
-    if os.path.exists(STATE_FILE):
-        os.remove(STATE_FILE)
-    n_long = scan(True, fetch=lambda i, t: {"4h": m4, "1h": m1, "15m": m15}[t], tickers=tk)
+    fresh()
+    n_long = scan(True, sources=src_for(mirror(c4), mirror(c1), mirror(c15)))
     print("selftest LONG found:", n_long)
 
     flat = _mk([1500.0] * 100, 0, 3600)
-    n2 = scan(True, fetch=lambda i, t: flat, tickers=tk)
+    fresh()
+    n2 = scan(True, sources=src_for(flat, flat, flat))
     print("selftest FLAT found:", n2)
-    return n == 1 and n_long == 1 and n2 == 0
+
+    # Hyperliquid parsing with sample payloads (shape taken from the public docs)
+    global hl_post
+    real_post = hl_post
+    now_ms = int(time.time() * 1000)
+
+    def fake_post(body):
+        if body["type"] == "metaAndAssetCtxs":
+            return [{"universe": [{"name": "BTC"}, {"name": "kPEPE"}, {"name": "OLD", "isDelisted": True}]},
+                    [{"markPx": "50000", "openInterest": "1000", "dayNtlVlm": "9e8"},
+                     {"markPx": "0.004", "openInterest": "9e9", "dayNtlVlm": "3e7"},
+                     {"markPx": "1", "openInterest": "1", "dayNtlVlm": "1"}]]
+        return [{"t": now_ms - 3600000 * (3 - i), "T": 0, "s": "BTC", "i": "1h",
+                 "o": "100", "c": "101", "h": "102", "l": "99", "v": "5", "n": 1} for i in range(3)]
+    hl_post = fake_post
+    try:
+        tk = hl_tickers()
+        ok_tk = set(tk) == {"BTC", "kPEPE"} and abs(tk["BTC"]["oi_usd"] - 5e7) < 1
+        ok_coins = hl_coins(tk, {"BTC"}) == ["kPEPE"]
+        rows = hl_fetch_candles("BTC", "1h", 3)
+        ok_rows = len(rows) == 2 and rows[0]["c"] == 101.0 and rows[0]["v"] == 5.0
+    finally:
+        hl_post = real_post
+    print("selftest HYPERLIQUID parsing:", ok_tk and ok_coins and ok_rows)
+    return n == 1 and n_long == 1 and n2 == 0 and ok_tk and ok_coins and ok_rows
 
 
 if __name__ == "__main__":

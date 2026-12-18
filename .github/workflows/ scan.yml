@@ -1,7 +1,7 @@
 name: scan
 on:
   schedule:
-    - cron: "*/15 * * * *"
+    - cron: "*/30 * * * *"
   workflow_dispatch:
     inputs:
       dry_run:
@@ -31,7 +31,7 @@ jobs:
       - name: Scan
         env:
           DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
-        run: python monitor.py ${{ github.event.inputs.dry_run == 'true' && '--dry-run' || '' }}
+        run: python .github/workflows/monitor.py ${{ github.event.inputs.dry_run == 'true' && '--dry-run' || '' }}
       - name: Save alert state
         if: always()
         uses: actions/cache/save@v4

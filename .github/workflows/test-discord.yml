@@ -1,0 +1,12 @@
+name: test-discord
+on:
+  workflow_dispatch:
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Send test message
+        env:
+          URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
+        run: |
+          curl -sS -o /dev/null -w "HTTP %{http_code}\n" -H "Content-Type: application/json" -d '{"content":"Test message from the monitor. Analysis only, no orders."}' "$URL"

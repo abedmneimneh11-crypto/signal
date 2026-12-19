@@ -1,0 +1,23 @@
+name: backtest
+on:
+  workflow_dispatch:
+    inputs:
+      post:
+        description: "Send the summary to Discord"
+        type: boolean
+        default: true
+permissions:
+  contents: read
+jobs:
+  backtest:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Backtest
+        env:
+          DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
+        run: python .github/workflows/backtest.py ${{ github.event.inputs.post == 'true' && '--post' || '' }}
